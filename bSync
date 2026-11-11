@@ -6,11 +6,17 @@
 ##   bSync [-i SECONDS] PATTERN    wait for your queued jobs whose name
 ##                                 matches the regex PATTERN
 ##
-## Checks every SECONDS (default 60) and prints a line when the count
-## changes. At the end, prints any job that did not end COMPLETED.
+## Checks squeue every SECONDS (default 60) and prints a line when the
+## count changes. When no job is queued, reads the final states from
+## sacct and prints any job that did not end COMPLETED.
 ##
-## Exit status: 0 all COMPLETED, 1 some job did not, 2 usage error,
-## 3 squeue or sacct failed 3 times in a row.
+## Job IDs get reused, so sacct is asked only for your jobs that were
+## still queued or running in the day before bSync started. A job that
+## ended earlier than that has no record here and counts as a failure.
+##
+## Exit status: 0 all COMPLETED, 1 some job did not or has no
+## accounting record, 2 usage error, 3 squeue or sacct failed 3 times
+## in a row.
 ##
 
 set -euo pipefail
@@ -36,6 +42,20 @@ query() {
     exit 3
 }
 
+# queued IDS: print the IDs in the comma-separated list IDS that squeue
+# still lists. squeue lists nothing for a job that has ended, except
+# that for a single ID that slurmctld has dropped it fails with
+# "Invalid job id specified"; count that as nothing listed.
+queued() {
+    local OUT
+    if OUT=$(squeue -h -j $1 -o '%i' 2>&1); then
+        echo "$OUT"
+    elif ! grep -q 'Invalid job id specified' <<< $OUT; then
+        echo "$OUT" >&2
+        return 1
+    fi
+}
+
 INTERVAL=60
 while getopts i:h OPT; do
     case $OPT in
@@ -48,18 +68,18 @@ shift $((OPTIND - 1))
 
 ACTIVE='PENDING|RUNNING|REQUEUED|SUSPENDED|COMPLETING|CONFIGURING|RESIZING'
 LAST=""
+SINCE=$(date -d '1 day ago' '+%FT%T')
 
 if [[ $* =~ ^[0-9_\ ]+$ ]]; then
-    # ID mode: poll sacct until it lists every job and none is active.
-    # A job sacct does not list yet counts as not ended.
+    # ID mode: poll squeue until it lists none of the IDs. squeue asks
+    # slurmctld, which knows a job as soon as sbatch returns and holds
+    # no record of an older job with the same ID.
     IDS=$(echo $* | tr ' ' ,)
     log "waiting for $# job(s): $*"
     while true; do
-        STATES=$(query sacct -X -n -P -j $IDS -o JobID,JobName,State)
-        TOTAL=$(grep -c '|' <<< $STATES || true)
-        RUNNING=$(grep -c -E "\|($ACTIVE)$" <<< $STATES || true)
-        [ $TOTAL -ge $# ] && [ $RUNNING -eq 0 ] && break
-        NOW="$((TOTAL - RUNNING)) of $# job(s) ended"
+        QUEUE=$(query queued $IDS)
+        [ -n "$QUEUE" ] || break
+        NOW="$(wc -w <<< $QUEUE) job(s) queued"
         [ "$NOW" = "$LAST" ] || log $NOW
         LAST=$NOW
         sleep $INTERVAL
@@ -87,7 +107,22 @@ else
     IDS=$(echo $SEEN | tr ' ' '\n' | sort -u | paste -sd,)
 fi
 
-STATES=$(query sacct -X -n -P -j $IDS -o JobID,JobName,State)
+# Final states. slurmdbd is updated after slurmctld, so ask up to 6
+# times, 10 seconds apart, until every ID has a record and none is
+# active. -u and -S keep out older jobs that had the same IDs.
+for TRY in 1 2 3 4 5 6; do
+    STATES=$(query sacct -X -n -P -u $USER -S $SINCE -j $IDS -o JobID,JobName,State)
+    MISSING=""
+    for ID in ${IDS//,/ }; do
+        grep -q "^${ID}[|_]" <<< $STATES || MISSING="$MISSING $ID"
+    done
+    [ -z "$MISSING" ] && ! grep -q -E "\|($ACTIVE)$" <<< $STATES && break
+    [ $TRY -eq 6 ] || sleep 10
+done
+if [ -n "$MISSING" ]; then
+    log "ERROR: no accounting record since $SINCE for:$MISSING"
+    exit 1
+fi
 if grep -v '|COMPLETED$' <<< $STATES; then
     log "ERROR: not all job(s) ended COMPLETED"
     exit 1
