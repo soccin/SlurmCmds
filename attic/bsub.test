@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# bsub.test -- drop-in bsub replacement that runs the command locally
+
+# Flags that consume the next argument
+OPTS_WITH_ARGS=(
+    -a -alloc_flags -app -b -c -C -clusters -cn_cu -cn_mem -core_isolation
+    -csm -cwd -D -data -datagrp -e -E -env -eo -Ep -eptl -ext -f -F -freq
+    -g -G -gpu -hostfile -i -is -J -Jd -jobaff -jsdl -jsdl_strict -jsm
+    -json -k -L -ln_mem -ln_slots -Lp -m -M -mig -n -network -nnodes
+    -notify -o -oo -outdir -p -P -pack -ptl -q -Q -R -rnc -s -S -sla
+    -smt -sp -stage -T -t -u -U -v -W -wa -We -wt -yaml -Zs
+)
+
+# Build a lookup for O(1) testing
+declare -A OPT_TAKES_ARG
+for opt in "${OPTS_WITH_ARGS[@]}"; do
+    OPT_TAKES_ARG[$opt]=1
+done
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --)
+            shift
+            break
+            ;;
+        -*)
+            if [[ -n "${OPT_TAKES_ARG[$1]}" ]]; then
+                shift 2   # consume flag and its argument
+            else
+                shift     # bare flag: -ar -B -H -hl -I -Ip -Is -IS -ISp -ISs
+                          # -IX -K -N -Ne -r -rn -step_cgroup -ti -tty -ul -x -XF
+            fi
+            ;;
+        *)
+            break         # first non-option token is the command
+            ;;
+    esac
+done
+
+if [[ $# -eq 0 ]]; then
+    echo "bsub.test: no command to run" >&2
+    exit 1
+fi
+
+exec "$@"

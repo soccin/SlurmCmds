@@ -1,194 +1,130 @@
 #!/bin/bash
+##
+## bSync: wait for SLURM jobs to end; exit 0 only if all ended COMPLETED.
+##
+##   bSync [-i SECONDS] ID...      wait for these job IDs
+##   bSync [-i SECONDS] PATTERN    wait for your queued jobs whose name
+##                                 matches the regex PATTERN
+##
+## Checks squeue every SECONDS (default 60) and prints a line when the
+## count changes. When no job is queued, reads the final states from
+## sacct and prints any job that did not end COMPLETED.
+##
+## Job IDs get reused, so sacct is asked only for your jobs that were
+## still queued or running in the day before bSync started. A job that
+## ended earlier than that has no record here and counts as a failure.
+##
+## Exit status: 0 all COMPLETED, 1 some job did not or has no
+## accounting record, 2 usage error, 3 squeue or sacct failed 3 times
+## in a row.
+##
 
-# slurm_wait.sh - Wait for SLURM jobs matching a pattern to finish
-# Usage: ./slurm_wait.sh <pattern> [options]
+set -euo pipefail
 
-# Default values
-PATTERN=""
-CHECK_INTERVAL=10
-VERBOSE=0
-USER_FILTER=""
-STATE_FILTER="PENDING,RUNNING,COMPLETING"
-
-# Function to display usage
 usage() {
-    cat << EOF
-Usage: $0 <pattern> [OPTIONS]
-
-Wait for all SLURM jobs matching a pattern to complete.
-
-Arguments:
-    pattern         Job name pattern/regex to match
-
-Options:
-    -i, --interval  Check interval in seconds (default: 10)
-    -u, --user      Filter by specific user (default: current user)
-    -s, --states    Comma-separated list of states to monitor 
-                    (default: PENDING,RUNNING,COMPLETING)
-    -v, --verbose   Enable verbose output
-    -h, --help      Display this help message
-
-Examples:
-    # Wait for all jobs with "simulation" in the name
-    $0 "simulation"
-    
-    # Wait for jobs matching regex pattern
-    $0 "^job_[0-9]+$"
-    
-    # Check every 5 seconds with verbose output
-    $0 "my_job" -i 5 -v
-    
-    # Wait for specific user's jobs
-    $0 "analysis" -u john_doe
-
-EOF
-    exit 1
+    sed -n 's/^## \{0,1\}//p' $0
+    exit 2
 }
 
-# Parse command line arguments
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -i|--interval)
-            CHECK_INTERVAL="$2"
-            shift 2
-            ;;
-        -u|--user)
-            USER_FILTER="$2"
-            shift 2
-            ;;
-        -s|--states)
-            STATE_FILTER="$2"
-            shift 2
-            ;;
-        -v|--verbose)
-            VERBOSE=1
-            shift
-            ;;
-        -h|--help)
-            usage
-            ;;
-        *)
-            if [[ -z "$PATTERN" ]]; then
-                PATTERN="$1"
-            else
-                echo "Error: Unexpected argument: $1"
-                usage
-            fi
-            shift
-            ;;
+log() {
+    echo "[$(date '+%F %T')] bSync: $*"
+}
+
+# query CMD...: run a SLURM query; retry 3 times a minute apart, then exit 3
+query() {
+    local N
+    for N in 1 2 3; do
+        "$@" && return
+        log "WARNING: $1 failed (try $N of 3)" >&2
+        sleep 60
+    done
+    log "ERROR: $1 failed 3 times" >&2
+    exit 3
+}
+
+# queued IDS: print the IDs in the comma-separated list IDS that squeue
+# still lists. squeue lists nothing for a job that has ended, except
+# that for a single ID that slurmctld has dropped it fails with
+# "Invalid job id specified"; count that as nothing listed.
+queued() {
+    local OUT
+    if OUT=$(squeue -h -j $1 -o '%i' 2>&1); then
+        echo "$OUT"
+    elif ! grep -q 'Invalid job id specified' <<< $OUT; then
+        echo "$OUT" >&2
+        return 1
+    fi
+}
+
+INTERVAL=60
+while getopts i:h OPT; do
+    case $OPT in
+        i) INTERVAL=$OPTARG ;;
+        *) usage ;;
     esac
 done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || usage
 
-# Check if pattern was provided
-if [[ -z "$PATTERN" ]]; then
-    echo "Error: No pattern specified"
-    usage
-fi
+ACTIVE='PENDING|RUNNING|REQUEUED|SUSPENDED|COMPLETING|CONFIGURING|RESIZING'
+LAST=""
+SINCE=$(date -d '1 day ago' '+%FT%T')
 
-# Set user filter to current user if not specified
-if [[ -z "$USER_FILTER" ]]; then
-    USER_FILTER=$(whoami)
-fi
-
-# Function to get matching jobs
-get_matching_jobs() {
-    local pattern="$1"
-    local user="$2"
-    local states="$3"
-    
-    # Get job list with squeue
-    # Format: jobid|jobname|state|user
-    squeue --noheader --format="%i|%j|%T|%u" --user="$user" --states="$states" 2>/dev/null | \
-    while IFS='|' read -r jobid jobname state username; do
-        # Skip empty lines
-        [[ -z "$jobid" ]] && continue
-
-        # Remove leading/trailing whitespace
-        jobname=$(echo "$jobname" | xargs)
-        jobid=$(echo "$jobid" | xargs)
-        state=$(echo "$state" | xargs)
-
-        # Check if job name matches pattern (using grep for regex support)
-        if echo "$jobname" | grep -qE "$pattern"; then
-            echo "$jobid:$jobname:$state"
-        fi
+if [[ $* =~ ^[0-9_\ ]+$ ]]; then
+    # ID mode: poll squeue until it lists none of the IDs. squeue asks
+    # slurmctld, which knows a job as soon as sbatch returns and holds
+    # no record of an older job with the same ID.
+    IDS=$(echo $* | tr ' ' ,)
+    log "waiting for $# job(s): $*"
+    while true; do
+        QUEUE=$(query queued $IDS)
+        [ -n "$QUEUE" ] || break
+        NOW="$(wc -w <<< $QUEUE) job(s) queued"
+        [ "$NOW" = "$LAST" ] || log $NOW
+        LAST=$NOW
+        sleep $INTERVAL
     done
-}
-
-# Function to display job status
-display_status() {
-    local jobs="$1"
-    local count=$(echo "$jobs" | grep -c "^[0-9]" 2>/dev/null)
-    
-    if [[ $VERBOSE -eq 1 ]] && [[ -n "$jobs" ]]; then
-        echo "----------------------------------------"
-        echo "Waiting for $count job(s) to complete:"
-        echo "----------------------------------------"
-        echo "JobID    JobName    State"
-        echo "----------------------------------------"
-        echo "$jobs" | while IFS=':' read -r jobid jobname state; do
-            if [[ -n "$jobid" ]]; then
-                printf "%-8s %-20s %-15s\n" "$jobid" "$jobname" "$state"
-            fi
-        done
-        echo "----------------------------------------"
-    else
-        if [[ $count -gt 0 ]]; then
-            echo "Waiting for $count job(s) matching pattern '$PATTERN'..."
-        fi
+else
+    # Pattern mode: poll squeue until none of your jobs match, keeping
+    # every matching ID seen for the final state check.
+    [ $# -eq 1 ] || usage
+    log "waiting for jobs whose name matches '$1'"
+    SEEN=""
+    while true; do
+        QUEUE=$(query squeue -h -u $USER -o '%F|%j')
+        MATCH=$(awk -F'|' -v P="$1" '$2 ~ P {print $1}' <<< $QUEUE)
+        [ -n "$MATCH" ] || break
+        SEEN="$SEEN $MATCH"
+        NOW="$(wc -w <<< $MATCH) job(s) queued"
+        [ "$NOW" = "$LAST" ] || log $NOW
+        LAST=$NOW
+        sleep $INTERVAL
+    done
+    if [ -z "$SEEN" ]; then
+        log "no queued jobs match '$1'"
+        exit 0
     fi
-}
-
-# Main monitoring loop
-if [[ $VERBOSE -eq 1 ]]; then
-    echo "Starting SLURM job monitor"
-    echo "Pattern: '$PATTERN'"
-    echo "User: $USER_FILTER"
-    echo "States: $STATE_FILTER"
-    echo "Check interval: ${CHECK_INTERVAL}s"
-    echo "----------------------------------------"
+    IDS=$(echo $SEEN | tr ' ' '\n' | sort -u | paste -sd,)
 fi
 
-# Initial check
-matching_jobs=$(get_matching_jobs "$PATTERN" "$USER_FILTER" "$STATE_FILTER")
-initial_count=$(echo "$matching_jobs" | grep -c "^[0-9]" 2>/dev/null)
-
-if [[ $initial_count -eq 0 ]]; then
-    if [[ $VERBOSE -eq 1 ]]; then
-        echo "No jobs found matching pattern '$PATTERN'"
-        echo "Exiting..."
-    fi
-    exit 0
-fi
-
-if [[ $VERBOSE -eq 1 ]]; then
-    echo "Found $initial_count job(s) matching pattern"
-fi
-display_status "$matching_jobs"
-
-# Monitor loop
-while true; do
-    echo sleep "$CHECK_INTERVAL"
-    sleep "$CHECK_INTERVAL"
-    
-    # Get current matching jobs
-    matching_jobs=$(get_matching_jobs "$PATTERN" "$USER_FILTER" "$STATE_FILTER")
-    current_count=$(echo "$matching_jobs" | grep -c "^[0-9]" 2>/dev/null)
-    
-    if [[ "$current_count" -eq 0 ]]; then
-        if [[ $VERBOSE -eq 1 ]]; then
-            echo "----------------------------------------"
-            echo "All jobs matching pattern '$PATTERN' have completed!"
-            echo "Exiting..."
-        fi
-        break
-    else
-        if [[ $VERBOSE -eq 1 ]]; then
-            display_status "$matching_jobs"
-        else
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] Still waiting for $current_count job(s)..."
-        fi
-    fi
+# Final states. slurmdbd is updated after slurmctld, so ask up to 6
+# times, 10 seconds apart, until every ID has a record and none is
+# active. -u and -S keep out older jobs that had the same IDs.
+for TRY in 1 2 3 4 5 6; do
+    STATES=$(query sacct -X -n -P -u $USER -S $SINCE -j $IDS -o JobID,JobName,State)
+    MISSING=""
+    for ID in ${IDS//,/ }; do
+        grep -q "^${ID}[|_]" <<< $STATES || MISSING="$MISSING $ID"
+    done
+    [ -z "$MISSING" ] && ! grep -q -E "\|($ACTIVE)$" <<< $STATES && break
+    [ $TRY -eq 6 ] || sleep 10
 done
-
-exit 0
+if [ -n "$MISSING" ]; then
+    log "ERROR: no accounting record since $SINCE for:$MISSING"
+    exit 1
+fi
+if grep -v '|COMPLETED$' <<< $STATES; then
+    log "ERROR: not all job(s) ended COMPLETED"
+    exit 1
+fi
+log "all $(grep -c '|' <<< $STATES) job(s) COMPLETED"

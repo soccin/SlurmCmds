@@ -1,0 +1,86 @@
+#!/bin/bash
+
+SBATCH=/usr/bin/sbatch
+
+# Common sbatch options that take arguments (not exhaustive but covers most cases)
+# For short options, we only check the first two characters (e.g., -J)
+OPTIONS_WITH_ARGS=(
+    -a -A -b -c -C -d -D -e -G -i -J -L -M -N -n -o -p -q -Q -t -w -x
+    --account --acctg-freq --array --batch --bb --bbf --begin --chdir
+    --cluster-constraint --clusters --comment --constraint --container
+    --core-spec --cores-per-socket --cpu-freq --cpus-per-gpu --cpus-per-task
+    --deadline --delay-boot --dependency --distribution --error --exclude
+    --export --export-file --gid --gpu-bind --gpu-freq --gpus --gpus-per-node
+    --gpus-per-socket --gpus-per-task --gres --gres-flags --hint
+    --input --job-name --licenses --mail-type --mail-user --mcs-label
+    --mem --mem-bind --mem-per-cpu --mem-per-gpu --mincpus --network --nice
+    --nodefile --nodelist --nodes --ntasks --ntasks-per-core --ntasks-per-gpu
+    --ntasks-per-node --ntasks-per-socket --output --partition --power
+    --priority --profile --qos --reservation --signal --sockets-per-node
+    --switches --thread-spec --threads-per-core --time --time-min --tmp
+    --uid --wckey --workdir --wrap
+)
+
+# Parse arguments to find script file
+script_file=""
+skip_next=false
+
+for arg in "$@"; do
+    if [ "$skip_next" = true ]; then
+        skip_next=false
+        continue
+    fi
+
+    # Check if it's a long option with value (--option=value)
+    if [[ "$arg" == --*=* ]]; then
+        continue
+    fi
+
+    # Check if it's an option (starts with -)
+    if [[ "$arg" == -* ]]; then
+        # Determine the option name to check against our list
+        if [[ "$arg" == --* ]]; then
+            # Long option without =
+            option_name="$arg"
+        else
+            # Short option (could be -abc or just -a)
+            # Extract just the first option (-a from -abc)
+            option_name="${arg:0:2}"
+        fi
+
+        # Check if this option takes an argument
+        for opt in "${OPTIONS_WITH_ARGS[@]}"; do
+            if [ "$option_name" = "$opt" ]; then
+                skip_next=true
+                break
+            fi
+        done
+        continue
+    fi
+
+    # Not an option, this is the script file
+    script_file="$arg"
+    break
+done
+
+if [ -z "$script_file" ]; then
+    # No script file found, just pass through
+    exec "$SBATCH" "$@"
+fi
+
+# Get script directory
+SCRIPT_PATH="$(readlink -f "$script_file")"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+
+# Replace script file with full path and add our export
+args=()
+for arg in "$@"; do
+    if [ "$arg" = "$script_file" ]; then
+        args+=("$SCRIPT_PATH")
+    else
+        args+=("$arg")
+    fi
+done
+
+exec "$SBATCH" --export="ALL,SBATCH_SCRIPT_DIR=$SCRIPT_DIR,IRIS_VAR1=${IRIS_VAR1}" "${args[@]}"
+#exec "$SBATCH" --export=SBATCH_SCRIPT_DIR="$SCRIPT_DIR",IRIS_VAR1=${IRIS_VAR1} "${args[@]}"
