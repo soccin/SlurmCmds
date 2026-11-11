@@ -1,0 +1,650 @@
+#! /usr/bin/perl -w
+###############################################################################
+#
+# bsub - submit jobs in familar openlava format.
+#
+#
+###############################################################################
+#  Copyright (C) 2015 SchedMD LLC.
+#  Written by Danny Auble <da@schedmd.com>.
+#
+#  This file is part of Slurm, a resource management program.
+#  For details, see <https://slurm.schedmd.com/>.
+#  Please also read the included file: DISCLAIMER.
+#
+#  Slurm is free software; you can redistribute it and/or modify it under
+#  the terms of the GNU General Public License as published by the Free
+#  Software Foundation; either version 2 of the License, or (at your option)
+#  any later version.
+#
+#  In addition, as a special exception, the copyright holders give permission
+#  to link the code of portions of this program with the OpenSSL library under
+#  certain conditions as described in each individual source file, and
+#  distribute linked combinations including the two. You must obey the GNU
+#  General Public License in all respects for all of the code used other than
+#  OpenSSL. If you modify file(s) with this exception, you may extend this
+#  exception to your version of the file(s), but you are not obligated to do
+#  so. If you do not wish to do so, delete this exception statement from your
+#  version.  If you delete this exception statement from all source files in
+#  the program, then also delete it here.
+#
+#  Slurm is distributed in the hope that it will be useful, but WITHOUT ANY
+#  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+#  FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+#  details.
+#
+#  You should have received a copy of the GNU General Public License along
+#  with Slurm; if not, write to the Free Software Foundation, Inc.,
+#  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA.
+#
+###############################################################################
+
+use strict;
+use FindBin;
+use Getopt::Long 2.24 qw(:config no_ignore_case require_order);
+use lib qw(/usr/lib64/perl5);
+use autouse 'Pod::Usage' => qw(pod2usage);
+use Slurm ':all';
+use Slurmdb ':all'; # needed for getting the correct cluster dims
+use Switch;
+use File::Spec;
+
+my (#$start_time,
+    #$account,
+    #$array,
+    $workdir,
+    $dependency,
+    $err_path,
+    #$export_env,
+    $exclusive,
+    $interactive,
+    #$hold,
+    #$resource_list,
+    $mail_begin,
+    $mail_end,
+    $mail_type,
+    $mail_user,
+    $job_name,
+    $node_list,
+    $mem_limit,
+    $min_proc,
+    $out_path,
+    #$priority,
+    $partition,
+    $time,
+    #$variable_list,
+    #@additional_attributes,
+    $help,
+    $man);
+
+my $sbatch = "/usr/bin/sbatch";
+my $salloc = "/usr/bin/salloc";
+my $srun = "/usr/bin/srun";
+
+#
+# .bsub options
+#
+
+sub read_config_defaults {
+    my $config_file = shift || '.bsub';
+    my %defaults = ();
+
+    # Check if config file exists in current directory
+    return %defaults unless -f $config_file;
+
+    open(my $fh, '<', $config_file) or do {
+        warn "Cannot open config file '$config_file': $!\n";
+        return %defaults;
+    };
+
+    while (my $line = <$fh>) {
+        chomp $line;
+
+        # Skip empty lines and comments
+        next if $line =~ /^\s*$/ || $line =~ /^\s*#/;
+
+        # Parse key=value pairs
+        if ($line =~ /^\s*([^=]+?)\s*=\s*(.*?)\s*$/) {
+            my ($key, $value) = ($1, $2);
+
+            # Remove quotes if present
+            $value =~ s/^["']|["']$//g;
+
+            $defaults{$key} = $value;
+        }
+    }
+
+    close($fh);
+    return %defaults;
+}
+
+#
+# Partition and run time defaults.  Jobs asking for less than
+# $short_limit minutes go to the short partitions, which turn around
+# much faster than the general ones.
+#
+my $default_partition = "cmobic_cpu";
+my $short_partitions  = "cmobic_short,cpushort";
+my $short_limit       = 120;
+my $default_time      = "1:59:00";
+
+my %config_defaults = read_config_defaults();
+$partition = $config_defaults{'partition'};
+$job_name = $config_defaults{'job_name'} || "BSUB";
+$mail_user = $config_defaults{'mail_user'};
+$mail_type = $config_defaults{'mail_type'};
+
+GetOptions(#'a=s'      => \$start_time,
+	   #'A=s'      => \$account,
+	   'B'        => \$mail_begin,
+	   'cwd=s'    => \$workdir,
+	   'e=s'      => \$err_path,
+	   #'h'        => \$hold,
+	   'I'        => \$interactive,
+	   #'j:s'      => sub { warn "option -j is the default, " .
+	   'J=s'      => \$job_name,
+	   #"stdout/stderr go into the same file\n" },
+	   #'J=s'      => \$array,
+	   #'l=s'      => \$resource_list,
+	   'm=s'      => \$node_list,
+	   'M=s'      => \$mem_limit,
+	   'n=s'      => \$min_proc,
+	   'o=s'      => \$out_path,
+	   #'p=i'      => \$priority,
+	   'q=s'      => \$partition,
+	   #'S=s'      => sub { warn "option -S is ignored, " .
+	   # "specify shell via #!<shell> in the job script\n" },
+	   #'t=s'      => \$array,
+	   'N'        => \$mail_end,
+	   #'v=s'      => \$variable_list,
+	   #'V'        => \$export_env,
+	   #'W=s'      => \@additional_attributes,
+	   'w=s'      => \$dependency,
+	   'W=s'      => \$time,
+	   'x'        => \$exclusive,
+	   'u=s'      => \$mail_user,
+	   'mail-type=s' => \$mail_type,
+	   'help|?'   => \$help,
+	   'man'      => \$man,
+	   )
+	or pod2usage(2);
+
+# Display usage if necessary
+pod2usage(0) if $help;
+if ($man) {
+	#print "i man if";
+        if ($< == 0) {   # Cannot invoke perldoc as root
+		my $id = eval { getpwnam("nobody") };
+		$id = eval { getpwnam("nouser") } unless defined $id;
+		$id = -2                          unless defined $id;
+		$<  = $id;
+        }
+        $> = $<;                         # Disengage setuid
+        $ENV{PATH} = "/bin:/usr/bin";    # Untaint PATH
+        delete @ENV{'IFS', 'CDPATH', 'ENV', 'BASH_ENV'};
+        if ($0 =~ /^([-\/\w\.]+)$/) { $0 = $1; }    # Untaint $0
+        else { die "Illegal characters were found in \$0 ($0)\n"; }
+        pod2usage(-exitstatus => 0, -verbose => 2);
+}
+
+# Use sole remaining argument as the exe or script
+my $script;
+if ($ARGV[0]) {
+	foreach (@ARGV) {
+	        $script .= "$_ ";
+	}
+} else {
+	$interactive = 1;
+	foreach (<STDIN>) {
+		chomp($_);
+		$script .= "$_\n";
+	}
+}
+#print "script = $script";
+
+#
+# Fill in the run time and the partition.  An explicit -q, or a
+# partition= line in .bsub, always wins over the time based choice.
+#
+$time = $default_time unless $time;
+
+if (!$partition) {
+	my $minutes = _parse_time_minutes($time);
+
+	if (defined($minutes) && $minutes < $short_limit) {
+		$partition = $short_partitions;
+	} else {
+		$partition = $default_partition;
+	}
+}
+
+my $command = $sbatch;
+
+if (!$script) {
+	if ($interactive) {
+		print "Full interactive mode is not currently possible.  Please give me a command to run.\n";
+		exit 1;
+	} else {
+		pod2usage(2);
+	}
+}
+
+$command .= " -e $err_path" if $err_path;
+#
+# Check if the out_path ends in a / and if it does
+# then set the out_path to $out_path/%j.out
+#
+if ($out_path) {
+	if ($out_path =~ /\/$/) {
+		mkdir($out_path, 0755) unless(-d $out_path );
+		$out_path = "$out_path%j.out";
+	}
+} else {
+	$out_path = "$job_name.%j.out";
+}
+$command .= " -o $out_path";
+
+
+$command .= " -D $workdir" if $workdir;
+
+#print " command = $command\n";
+
+
+#$command .= " -n$node_opts{task_cnt}" if $ntask_cnt;
+
+if ($node_list) {
+	my $node_list_tmp = _parse_node_list($node_list);
+	$command .= " -w $node_list_tmp";
+}
+
+$command .= " --mem=$mem_limit"   if $mem_limit;
+$command .= " -J $job_name" if $job_name;
+
+if ($min_proc) {
+	my $min_proc_tmp = _parse_procs($min_proc);
+	$command .= " -c $min_proc_tmp";
+}
+$command .= " -t $time" if $time;
+$command .= " --dependency=\"" . _parse_dependency($dependency) . "\""
+	if $dependency;
+$command .= " -p $partition" if $partition;
+$command .= " --exclusive" if $exclusive;
+$command .= " --mail-user=$mail_user" if $mail_user;
+unless ($mail_type) {
+	my @types;
+	push @types, "BEGIN" if $mail_begin;
+	push @types, "END", "FAIL" if $mail_end || ($mail_user && !$mail_begin);
+	$mail_type = join(",", @types) if @types;
+}
+$command .= " --mail-type=$mail_type" if $mail_type;
+
+# Here we are checking to see if the file is a known bsub script.
+# If it isn't wrap it.  We have seen with certain scripts they need $0
+# to point to the original script's name.  Since Slurm will rename the
+# batch script when it gets ran on a compute node it breaks the $0
+# functionality.  If we wrap it the problem is solved.
+if ($interactive || !_check_bsub_script($ARGV[0])) {
+	$command .=" --wrap=\"$script\"";
+} else {
+	$command .= " $script";
+}
+#print " command = $command\n";
+#exit;
+
+# Execute the command and capture its stdout, stderr, and exit status. Note
+# that if interactive mode was requested, the standard output and standard
+# error are _not_ captured.
+
+print("\n=================================\n" .
+	"The command was:\n" .
+	"'$command'\n");
+
+
+# Execute the command and capture the combined stdout and stderr.
+my @command_output = `$command 2>&1`;
+
+#Save the command exit status.
+my $command_exit_status = $?;
+
+# If available, extract the job ID from the command output and print
+# it to stdout, as done in the OpenLava version of bsub.
+if ($command_exit_status == 0) {
+	my @spcommand_output=split(" ",
+				   $command_output[$#command_output]);
+	my $job_id = $spcommand_output[$#spcommand_output];
+	_print_job_submitted($job_id);
+} else {
+	print("There was an error running the Slurm sbatch command.\n" .
+	      "The command was:\n" .
+	      "'$command'\n" .
+	      "and the output was:\n" .
+	      "'@command_output'\n");
+}
+# Exit with the command return code.
+exit($command_exit_status >> 8);
+
+# Return the number of minutes in a Slurm time specification, or undef if
+# it is not one we understand (UNLIMITED, garbage, ...).  The accepted
+# formats are the ones sbatch -t takes: minutes, minutes:seconds,
+# hours:minutes:seconds, days-hours, days-hours:minutes and
+# days-hours:minutes:seconds.
+sub _parse_time_minutes {
+	my ($spec) = @_;
+
+	return undef unless defined $spec;
+
+	$spec =~ s/^\s+//;
+	$spec =~ s/\s+$//;
+
+	my ($has_days, $days, $rest) = (0, 0, $spec);
+	if ($spec =~ /^(\d+)-(.*)$/) {
+		($has_days, $days, $rest) = (1, $1, $2);
+	}
+
+	my @fields = split(/:/, $rest, -1);
+	return undef unless @fields && @fields <= 3;
+	return undef if grep { !/^\d+$/ } @fields;
+
+	my ($hours, $minutes, $seconds) = (0, 0, 0);
+	if ($has_days) {
+		# days-hours[:minutes[:seconds]]
+		($hours, $minutes, $seconds) = (@fields, 0, 0);
+	} elsif (@fields == 1) {
+		$minutes = $fields[0];
+	} elsif (@fields == 2) {
+		($minutes, $seconds) = @fields;
+	} else {
+		($hours, $minutes, $seconds) = @fields;
+	}
+
+	return ($days * 24 * 60) + ($hours * 60) + $minutes + ($seconds / 60);
+}
+
+# Translate an LSF/OpenLava style -w dependency expression into the Slurm
+# --dependency equivalent.  A bare job id is treated as ended(job_id), ie
+# "run once that job finishes, however it finishes".
+sub _parse_dependency {
+	my ($expr) = @_;
+
+	my %cond_map = ('ended'     => 'afterany',
+			'done'      => 'afterok',
+			'exit'      => 'afternotok',
+			'started'   => 'after',
+			'post_done' => 'afterok',
+			'post_err'  => 'afternotok');
+
+	# Slurm joins dependencies with "," for AND and "?" for OR, and the
+	# two cannot be mixed in one expression.
+	my @parts = split(/\s*(&&|\|\|)\s*/, $expr);
+	my ($seen_and, $seen_or) = (0, 0);
+	my @terms;
+
+	foreach my $part (@parts) {
+		next if $part =~ /^\s*$/;
+
+		if ($part eq '&&') {
+			$seen_and = 1;
+			next;
+		} elsif ($part eq '||') {
+			$seen_or = 1;
+			next;
+		}
+
+		my ($cond, $job_id);
+		if ($part =~ /^\s*(\w+)\s*\(\s*(.+?)\s*\)\s*$/) {
+			($cond, $job_id) = (lc($1), $2);
+			die "bsub: unknown dependency condition " .
+			    "'$cond' in '-w $expr'\n"
+				unless exists $cond_map{$cond};
+		} elsif ($part =~ /^\s*([\d_\[\]:,-]+)\s*$/) {
+			# Bare job id, default to ended()
+			($cond, $job_id) = ('ended', $1);
+		} else {
+			die "bsub: cannot parse dependency '$part' " .
+			    "in '-w $expr'\n";
+		}
+
+		push @terms, "$cond_map{$cond}:$job_id";
+	}
+
+	die "bsub: no dependency given with -w\n" unless @terms;
+	die "bsub: cannot mix && and || in '-w $expr', " .
+	    "Slurm does not support it\n"
+		if $seen_and && $seen_or;
+
+	return join($seen_or ? "?" : ",", @terms);
+}
+
+sub _get_default_partition_name {
+
+	my $resp = Slurm->load_partitions(0, SHOW_ALL);
+	if(!$resp) {
+		die "Problem loading partitions.\n";
+	}
+
+	foreach my $part (@{$resp->{partition_array}}) {
+
+		if ($part->{flags} & PART_FLAG_DEFAULT) { # Default
+			return $part->{name};
+		}
+	}
+	return "Unknown";
+}
+
+sub _print_job_submitted {
+	my ($job_id) = @_;
+
+	print "Job <$job_id> is submitted to ";
+	if (!$partition) {
+		print "default queue <" . _get_default_partition_name() . ">\n";
+	} else {
+		print "queue <$partition>\n";
+	}
+}
+
+# Get the process count
+sub _parse_procs {
+	my ($procs_range) = @_;
+
+	# Get the max process count if it exists
+	if ($procs_range =~ /,/) {
+		my @sub_parts = split(/,/, $procs_range);
+			return $sub_parts[1];
+	} else {
+		return $procs_range;
+	}
+}
+
+sub _check_bsub_script {
+	my ($script) = @_;
+
+	my $rc = 0;
+
+	if (open (my $file, "<$script")) {
+		my $line = <$file>;
+
+		# check to make sure this is a script to begin with
+		if ($line =~ /\#!/) {
+			# Now check the first lines and make sure the first line
+			# that isn't a comment is a #BSUB line.  If it isn't
+			# we will presume this file needs to be wrapped.
+			while ($line = <$file>) {
+				next if ($line =~ /^$/);
+
+				if ($line =~ /^\#BSUB/) {
+					$rc = 1;
+				} elsif ($line =~ /^\#/) {
+					next;
+				}
+
+				last;
+			}
+		}
+
+		close $file;
+	}
+
+	return $rc;
+}
+
+sub _parse_node_list {
+	my ($node_string) = @_;
+	my $hostlist = "";
+
+	# Create the hostlist for formatting
+	my $hl = Slurm::Hostlist::create("");
+
+	my @sub_parts = split(/ /, $node_string);
+	foreach my $sub_part (@sub_parts) {
+		if(!Slurm::Hostlist::push($hl, $sub_part)) {
+			print "problem pushing host $sub_part onto hostlist\n";
+		}
+	}
+
+        $hostlist = Slurm::Hostlist::ranged_string($hl);;
+	my $hl_cnt = Slurm::Hostlist::count($hl);
+
+	return $hostlist;
+}
+
+##############################################################################
+
+__END__
+
+=head1 NAME
+
+B<bsub> - submit a batch job in a familiar OpenLava format
+
+=head1 SYNOPSIS
+
+bsub
+      [-B]
+      [-cwd Working Directory Path]
+      [-e Error Path]
+      [-I Interactive Mode]
+      [-m Node List]
+      [-M Memory Limit]
+      [-n Min Process]
+      [-N]
+      [-o Output Path]
+      [-q Queue Name]
+      [-u Mail User]
+      [-w Dependency]
+      [-W Time]
+      [-x Exclusive]
+      [--mail-type Type]
+      [-h]
+      [script]
+
+=head1 DESCRIPTION
+
+The B<bsub> submits batch jobs. It is aimed to be feature-compatible with OpenLavas' bsub.
+
+=head1 OPTIONS
+
+=over 4
+
+=item B<-B>
+
+Send mail when the job begins (Slurm C<--mail-type=BEGIN>).  Combine
+with B<-N> for begin, end and fail mail.
+
+=item B<-cwd Working Directory Path>
+
+Specify the working directory path for the job.
+
+=item B<-e Error Path>
+
+Specify a new path to receive the standard error output for the job.
+
+=item B<-I>
+
+Interactive execution.
+
+=item B<-J Job Name>
+
+Name if the job to be submitted.
+
+=item B<-m Host List>
+
+Space separated list of hosts that this job will run on.
+
+=item B<-M Memory Limit>
+
+Memory limit of the job.
+
+=item B<-n Min Processes>
+
+Minimum number of processes for the job.
+
+=item B<-N>
+
+Send mail when the job ends or fails (Slurm C<--mail-type=END,FAIL>).
+
+=item B<-o out_path>
+
+Specify the path to a file to hold the standard output from the job.
+
+=item B<-q Queue>
+
+The partition that this job will run on.  If it is not given, the
+partition is chosen from the requested run time: jobs of less than two
+hours go to C<cmobic_short,cpushort> and everything else goes to
+C<cmobic_cpu>.  An explicit B<-q>, or a C<partition=> line in a C<.bsub>
+file in the current directory, always wins over that choice.
+
+=item B<-u Mail User>
+
+Address for job mail (Slurm C<--mail-user>).  If it is given and neither
+B<-B>, B<-N> nor B<--mail-type> is set, the type defaults to C<END,FAIL>.
+A C<mail_user=> line in C<.bsub> is used when B<-u> is omitted.
+
+=item B<--mail-type Type>
+
+Slurm mail events, for example C<END,FAIL> or C<BEGIN,END,FAIL>.  A
+C<mail_type=> line in C<.bsub> is used when this option is omitted.
+
+=item B<-w Dependency>
+
+Wait for other jobs to reach a given state before starting this one.  A
+bare job id is treated as B<ended(job_id)>, so C<-w 12345> runs this job
+once job 12345 finishes, successfully or not.
+
+The supported conditions and the Slurm dependency they map to are:
+
+    ended(id)      afterany     job finished, any exit status
+    done(id)       afterok      job finished with exit status 0
+    exit(id)       afternotok   job finished with a non-zero exit status
+    started(id)    after        job has started
+    post_done(id)  afterok
+    post_err(id)   afternotok
+
+Conditions may be joined with C<&&> (all must be met) or C<||> (any one
+must be met), but the two cannot be mixed in a single expression.
+
+=item B<-W Time>
+
+Run time of the job, in the format B<sbatch -t> expects: I<minutes>,
+I<minutes:seconds>, I<hours:minutes:seconds>, I<days-hours>,
+I<days-hours:minutes> or I<days-hours:minutes:seconds>.  Note that this
+is not the LSF format, so C<-W 5:00> is five minutes, not five hours.
+
+If it is not given the job asks for C<1:59:00>, which keeps it under the
+two hour cutoff for the short partitions.
+
+=item B<-x Exclusive>
+
+Run this job in exclusive mode. Job will not share nodes with other jobs.
+
+=item B<-?> | B<--help>
+
+brief help message
+
+=item B<--man>
+
+full documentation
+
+=back
+
+=cut
+

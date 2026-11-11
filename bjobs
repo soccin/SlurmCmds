@@ -1,0 +1,46 @@
+#!/bin/bash
+
+#
+# Show the slurm queue with the job name column sized to fill the
+# terminal. The other columns plus separators use FIXED_WIDTH
+# characters. The header is printed here rather than by squeue so the
+# labels can be shortened without disturbing the column alignment.
+#
+
+FIXED_WIDTH=50
+MIN_NAME_WIDTH=10
+
+width=$(getTTYWidth 2>/dev/null)
+[[ $width =~ ^[0-9]+$ ]] || width=138
+
+nameWidth=$((width - FIXED_WIDTH))
+((nameWidth < MIN_NAME_WIDTH)) && nameWidth=$MIN_NAME_WIDTH
+
+printf "%8s %${nameWidth}s %2s %7s %5s %8s %s\n" \
+    JOBID NAME ST TIME NODES NODELIST LIMIT
+
+#
+# Rewrite the pending reasons as bare uppercase labels, re-padded to
+# the width of what they replaced so the columns stay aligned. The
+# lookahead restricts the match to the reason field (second to last),
+# so a job name containing the same word is left alone.
+#
+
+squeue --noheader -o "%.8i %.${nameWidth}j %.2t %.7M %.5D %.8R %l" "$@" |
+    perl -pe '
+        #
+        # The reason is truncated to the column width, so match on a
+        # four character stem rather than the whole word. Four is
+        # enough to keep Reso(urces) distinct from Rese(rvation).
+        #
+        BEGIN {
+            %short = (
+                Depe => "DEPEND",
+                Prio => "PRIOR",
+                Reso => "RESRC",
+            );
+        }
+        s/\((Depe|Prio|Reso)\S*(?=\s+\S+$)/
+            sprintf "%*.*s", length($&), length($&), $short{$1}/e;
+    ' |
+    sort -Vr
